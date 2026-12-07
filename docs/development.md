@@ -4,9 +4,9 @@
 
 ## 本地开发 / Local development
 
-需要 Node.js `^20.19.0` 或 `>=22.12.0`。仓库包含 npm 锁文件，推荐使用 `npm ci`。
+需要 Node.js `>=22.13.0`。仓库包含 npm 锁文件，推荐使用 `npm ci`。
 
-Use Node.js `^20.19.0` or `>=22.12.0`. Install the locked dependency tree with `npm ci`.
+Use Node.js `>=22.13.0`. Install the locked dependency tree with `npm ci`.
 
 ```bash
 npm ci

@@ -5,7 +5,7 @@
 // Layout (little-endian), 20-byte header, followed by an OPTIONAL fixed-size
 // name field, followed by `blockLen` payload bytes:
 //   0  u8   magic 0xD1
-//   1  u8   magic 0x0C
+//   1  u8   0x0C = legacy, 0xA7 = SHA-256 envelope
 //   2  u16  sessionId   random per sender start
 //   4  u32  seq         drives the fountain PRNG (see fountain.ts)
 //   8  u16  k           source block count
@@ -39,6 +39,13 @@ export const MAX_BLOCK_LEN = 2953 - HEADER_LEN;
 export const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
 const MAGIC0 = 0xd1;
 const MAGIC1 = 0x0c;
+const VERIFIED_MAGIC1 = 0xa7;
+/** Compression byte + original length (u32 LE) + SHA-256 of original bytes. */
+export const VERIFIED_PREFIX_LEN = 37;
+
+export function wireSizeLimit(verified: boolean): number {
+  return MAX_TRANSFER_BYTES + (verified ? VERIFIED_PREFIX_LEN : 0);
+}
 
 export type TransferKind = "file" | "text";
 // NAME_MAX leaves one byte in the fixed name area for the transfer kind.
@@ -74,13 +81,14 @@ export function encodeName(name: string): Uint8Array {
 
 export function packFrame(
   h: FrameHeader, block: Uint8Array, name?: string, kind: TransferKind = "file",
+  verified = false,
 ): Uint8Array {
   const enc = name ? encodeName(name) : null;
   const nameLen = enc ? enc.length : 0;
   const out = new Uint8Array(HEADER_LEN + 1 + NAME_FIELD_LEN + block.length);
   const dv = new DataView(out.buffer);
   dv.setUint8(0, MAGIC0);
-  dv.setUint8(1, MAGIC1);
+  dv.setUint8(1, verified ? VERIFIED_MAGIC1 : MAGIC1);
   dv.setUint16(2, h.sessionId, true);
   dv.setUint32(4, h.seq, true);
   dv.setUint16(8, h.k, true);
@@ -96,9 +104,10 @@ export function packFrame(
 
 export function parseFrame(
   bytes: Uint8Array,
-): { header: FrameHeader; block: Uint8Array; name: string; kind: TransferKind } | null {
+): { header: FrameHeader; block: Uint8Array; name: string; kind: TransferKind; verified: boolean } | null {
   if (bytes.length <= HEADER_LEN) return null;
-  if (bytes[0] !== MAGIC0 || bytes[1] !== MAGIC1) return null;
+  const verified = bytes[1] === VERIFIED_MAGIC1;
+  if (bytes[0] !== MAGIC0 || (!verified && bytes[1] !== MAGIC1)) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const header: FrameHeader = {
     sessionId: dv.getUint16(2, true),
@@ -109,10 +118,11 @@ export function parseFrame(
     payloadFnv: dv.getUint32(16, true),
   };
   if (header.k === 0 || header.blockLen === 0 || header.totalLen === 0) return null;
+  if (verified && header.totalLen <= VERIFIED_PREFIX_LEN) return null;
   let name = "";
   let kind: TransferKind = "file"; // old senders have no text/file distinction
   if (bytes.length === HEADER_LEN + header.blockLen) {
-    // legacy frame — no name field
+    if (verified) return null; // the verified format always carries metadata
   } else {
     const nameLen = bytes[HEADER_LEN]!;
     if (nameLen > NAME_MAX) return null;
@@ -124,7 +134,7 @@ export function parseFrame(
       name = new TextDecoder().decode(bytes.subarray(HEADER_LEN + 1, HEADER_LEN + 1 + nameLen));
     }
   }
-  return { header, block: bytes.subarray(bytes.length - header.blockLen), name, kind };
+  return { header, block: bytes.subarray(bytes.length - header.blockLen), name, kind, verified };
 }
 
 export type HeaderReject = { kind: "invalid"; reason: "zero" | "blockLen" | "capacity" | "sparse" };

@@ -1,5 +1,5 @@
 import type { ReaderOptions, ReadResult } from "zxing-wasm/reader";
-import { headerReject, MAX_TRANSFER_BYTES, parseFrame } from "../shared/protocol";
+import { headerReject, parseFrame, wireSizeLimit } from "../shared/protocol";
 
 type Rect = { x: number; y: number; width: number; height: number };
 type Reader = (image: ImageData, options: ReaderOptions) => Promise<ReadResult[]>;
@@ -14,7 +14,7 @@ function transferCodes(results: ReadResult[]): ReadResult[] {
   return results.filter((r) => {
     if (!r.isValid) return false;
     const parsed = parseFrame(r.bytes);
-    return parsed !== null && !headerReject(parsed.header) && parsed.header.totalLen <= MAX_TRANSFER_BYTES;
+    return parsed !== null && !headerReject(parsed.header) && parsed.header.totalLen <= wireSizeLimit(parsed.verified);
   });
 }
 

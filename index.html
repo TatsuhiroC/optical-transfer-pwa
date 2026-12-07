@@ -396,6 +396,13 @@
             <summary data-i18n="send.settings">Settings</summary>
             <div class="row">
               <label>
+                <span data-i18n="send.format">传输格式</span>
+                <select id="cfg-format" aria-describedby="send-format-hint">
+                  <option value="verified" selected data-i18n="send.formatVerified">SHA-256＋压缩</option>
+                  <option value="legacy" data-i18n="send.formatLegacy">兼容旧版</option>
+                </select>
+              </label>
+              <label>
                 <span data-i18n="send.txFps">tx fps</span>
                 <select id="cfg-fps">
                   <option>10</option>
@@ -446,6 +453,9 @@
                 </select>
               </label>
             </div>
+            <p class="hint left" id="send-format-hint" data-i18n="send.formatHint">
+              对方使用旧版时，请选择兼容旧版。
+            </p>
             <div
               class="hint"
               style="text-align: left; padding-top: 8px"
@@ -592,6 +602,17 @@
               <span data-i18n="ui.diagnostics">详细信息</span
               ><span data-i18n="ui.statsDetails">运行状态与识别指标</span>
             </summary>
+            <div class="settings" id="camera-picker" hidden>
+              <div class="row">
+                <label>
+                  <span data-i18n="receive.cameraSelect">选择摄像头</span>
+                  <select id="cfg-camera">
+                    <option value="" data-i18n="receive.cameraAuto">自动</option>
+                  </select>
+                </label>
+              </div>
+              <p class="hint left" id="camera-status" role="status"></p>
+            </div>
             <section
               class="capabilities"
               aria-label="运行能力"

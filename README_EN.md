@@ -21,7 +21,8 @@ Transfer photos, files and text between phones and computers using a screen and 
 
 - **Files and messages stay distinct**: choose photos, drag in a file, or type and paste up to 4 MiB of text. Messages can be copied directly; TXT documents remain files.
 - **One code for small content**: use a static QR when everything fits; larger content switches to fountain-coded animated QR frames.
-- **Tolerates missed scans, verifies before export**: animated transfers handle missing, duplicate and reordered frames. Export becomes available after enough data arrives and the integrity check passes.
+- **Compresses when it helps, verifies before export**: gzip is used when it shrinks the content. Animated transfers tolerate missed, duplicate and reordered frames. The default format checks the original bytes with SHA-256 before export.
+- **Choose the receiving camera**: after starting the camera, choose a lens under Details. Continuous focus is enabled when the device supports it.
 - **Progress you can read**: see reception speed, elapsed time and estimated time remaining (ETA). Large file sizes automatically use MB.
 - **Save, share and forward**: save files, copy messages, or relay to another device while preserving the content kind. System sharing depends on device support.
 - **Invite with a scan**: tap “Invite” on the home page; the other person scans the URL code to open the same site.
@@ -36,7 +37,7 @@ A recent capacity improvement adds **100 content bytes per default frame, about 
 2. **Choose a file or enter text on the sender** and keep the QR code on screen.
 3. **Open Receive and start its camera**, point it at the code, then save the file or copy the message after verification.
 
-Raise the sender’s brightness, keep the whole QR code in view, and hold both devices steady.
+Raise the sender’s brightness, keep the whole QR code in view, and hold both devices steady. For an older receiver, select “Older receiver compatibility” under Transfer format in the sender settings.
 
 ## Install and use offline
 

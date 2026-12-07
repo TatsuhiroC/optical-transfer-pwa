@@ -7,11 +7,13 @@ import { DecodeLimitError, LTDecoder } from "../shared/fountain";
 import {
   fnv1a,
   headerReject,
-  MAX_TRANSFER_BYTES,
+  wireSizeLimit,
   parseFrame,
   type FrameHeader,
   type TransferKind,
 } from "../shared/protocol";
+import { verifyPayload } from "../shared/transfer-payload";
+import { enableContinuousFocus, openCamera } from "./camera";
 import { setTransferActive, store } from "./store";
 import { ScreenWakeLock } from "./wake-lock";
 import { guessMime, sniffMime, hasExtension, extForMime } from "./util";
@@ -42,6 +44,9 @@ const bar = $("bar");
 const progressFrames = $("progress-frames");
 const progressPercent = $("progress-percent");
 const result = $("result");
+const cameraSelect = $("cfg-camera") as HTMLSelectElement;
+const cameraPicker = $("camera-picker");
+const cameraStatus = $("camera-status");
 const settings = $("settings") as HTMLDetailsElement;
 const metricsEl = $("metrics");
 const restartBtn = $("restart") as HTMLButtonElement;
@@ -51,7 +56,7 @@ const pulses = [...$("frame-pulses").children] as HTMLElement[];
 let pulseIdx = 0;
 let stream: MediaStream | null = null;
 let decoder: LTDecoder | null = null;
-let session: { header: FrameHeader; name: string; kind: TransferKind } | null = null;
+let session: { header: FrameHeader; name: string; kind: TransferKind; verified: boolean } | null = null;
 let entered = false;
 let running = false;
 let starting = false;
@@ -61,6 +66,9 @@ const previewUrls = new Set<string>();
 const workerTimers: number[] = [];
 let startTs = 0;
 let captureGen = 0;
+let cameraRequest: AbortController | undefined;
+let verification: AbortController | undefined;
+let selectedCamera = "";
 let done = false;
 let statsTimer: number | undefined;
 let progressDirty = false;
@@ -128,8 +136,54 @@ function showPhase(next: ReceivePhase) {
 
 startBtn.onclick = () => void start();
 
-function stopCapture() {
+cameraSelect.onchange = () => {
+  if (starting || done || verification) {
+    cameraSelect.value = selectedCamera;
+    return;
+  }
+  if (!running) {
+    selectedCamera = cameraSelect.value;
+    return;
+  }
+  const previous = stream?.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? selectedCamera;
+  selectedCamera = cameraSelect.value;
+  stopCapture(true);
+  void start(previous);
+};
+
+async function updateCameraPicker(gen: number) {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    if (gen !== captureGen || !running) return;
+    const cameras = devices.filter(device => device.kind === "videoinput" && device.deviceId);
+    const automatic = document.createElement("option");
+    automatic.value = "";
+    setText(automatic, "receive.cameraAuto");
+    const options = cameras.map((device, index) => {
+      const option = document.createElement("option");
+      option.value = device.deviceId;
+      if (device.label) option.textContent = device.label;
+      else setText(option, "receive.cameraNumber", { n: index + 1 });
+      return option;
+    });
+    cameraSelect.replaceChildren(automatic, ...options);
+    if (selectedCamera && !cameras.some(camera => camera.deviceId === selectedCamera)) {
+      selectedCamera = "";
+    }
+    cameraSelect.value = selectedCamera;
+    cameraPicker.hidden = cameras.length < 2;
+  } catch {
+    // Some browsers expose a usable camera but no list of devices.
+  }
+}
+
+function stopCapture(keepTransferActive = false) {
   captureGen++;
+  cameraRequest?.abort();
+  cameraRequest = undefined;
+  verification?.abort();
+  verification = undefined;
+  cameraSelect.disabled = true;
   running = false;
   starting = false;
   stream?.getTracks().forEach((track) => track.stop());
@@ -142,7 +196,7 @@ function stopCapture() {
   workerTimers.length = 0;
   clearInterval(statsTimer);
   wakeLock.setActive(false);
-  setTransferActive("receive", false);
+  if (!keepTransferActive) setTransferActive("receive", false);
 }
 
 function failReceive(key: I18nKey) {
@@ -158,8 +212,8 @@ function failReceive(key: I18nKey) {
   restartBtn.style.display = "block";
 }
 
-async function start() {
-  if (!entered || running || starting) return;
+async function start(previousCamera?: string) {
+  if (!entered || running || starting || done) return;
   const secure =
     window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
   if (!secure) {
@@ -169,8 +223,12 @@ async function start() {
     return;
   }
   const gen = ++captureGen;
+  const request = new AbortController();
+  cameraRequest = request;
   starting = true;
-  showPhase("starting");
+  cameraSelect.disabled = true;
+  cameraStatus.textContent = "";
+  if (previousCamera === undefined) showPhase("starting");
   setTransferActive("receive", true);
   capSet("cap-secure", "pass", "receive.capPass");
   const captureWidth = Number(($("cfg-width") as HTMLSelectElement).value);
@@ -180,40 +238,61 @@ async function start() {
   settings.style.display = "none";
   startBtn.style.display = "none";
   restartBtn.style.display = "block";
-  const base: MediaTrackConstraints = {
-    facingMode: "environment",
-    width: { ideal: captureWidth },
-    height: { ideal: Math.round((captureWidth * 3) / 4) },
-  };
-  try {
-    let granted: MediaStream;
-    try {
-      granted = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { ...base, frameRate: { exact: captureFps } },
-      });
-    } catch (err) {
-      if (gen !== captureGen || !entered) return;
-      if (!(err instanceof DOMException && err.name === "OverconstrainedError"))
-        throw err;
-      granted = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { ...base, frameRate: { ideal: captureFps } },
-      });
-    }
-    if (gen !== captureGen || !entered) {
-      granted.getTracks().forEach((track) => track.stop());
-      return;
+  // Some phones can only open one camera at a time. The caller has stopped
+  // the old capture, but the decoder can continue from the same session.
+  const acquire = async (deviceId: string) => {
+    const granted = await openCamera(navigator.mediaDevices, deviceId, captureWidth, captureFps, request.signal);
+    // The request may have been cancelled after openCamera resolved.
+    if (request.signal.aborted) {
+      granted.getTracks().forEach(track => track.stop());
+      request.signal.throwIfAborted();
     }
     stream = granted;
     video.srcObject = granted;
-    await video.play();
+    try {
+      await video.play();
+      request.signal.throwIfAborted();
+    } catch (error) {
+      if (gen === captureGen && stream === granted) {
+        granted.getTracks().forEach(track => track.stop());
+        stream = null;
+        video.srcObject = null;
+      }
+      throw error;
+    }
+    return granted;
+  };
+
+  try {
+    let granted: MediaStream;
+    try {
+      granted = await acquire(selectedCamera);
+    } catch (error) {
+      if (gen !== captureGen || !entered) return;
+      if (previousCamera === undefined && !selectedCamera) throw error;
+      if (error instanceof DOMException && ["NotAllowedError", "PermissionDeniedError"].includes(error.name))
+        throw error;
+      const fallback = previousCamera ?? "";
+      if (fallback === selectedCamera) throw error;
+      granted = await acquire(fallback);
+      if (gen !== captureGen || !entered) return;
+      selectedCamera = fallback;
+      setText(cameraStatus, fallback ? "receive.cameraRestored" : "receive.cameraFallback");
+    }
     if (gen !== captureGen || !entered) return;
     running = true;
     starting = false;
+    cameraSelect.disabled = false;
+    cameraSelect.value = selectedCamera;
+    void updateCameraPicker(gen);
+    void enableContinuousFocus(granted.getVideoTracks?.()[0]);
+    if (decoder) {
+      lastFrameTs = performance.now();
+      receptionEstimator.reset();
+    }
     capSet("cap-camera", "pass", "receive.capPass");
-    showPhase("searching");
-    setText(stats, "receive.searching");
+    showPhase(decoder ? "receiving" : "searching");
+    if (!decoder) setText(stats, "receive.searching");
     preview.style.display = "block";
     metricsEl.style.display = "grid";
     progressEl.style.display = "block";
@@ -266,13 +345,8 @@ async function start() {
     wakeLock.setActive(true);
   } catch (err) {
     if (gen !== captureGen || !entered) return;
-    stopCapture();
-    settings.style.display = "";
-    startBtn.style.display = "";
-    preview.style.display = "none";
-    metricsEl.style.display = "none";
-    progressEl.style.display = "none";
-    restartBtn.style.display = "none";
+    if (previousCamera !== undefined) selectedCamera = "";
+    resetReceive();
     capSet("cap-camera", "fail", "receive.capFail");
     const denied =
       err instanceof DOMException &&
@@ -362,10 +436,11 @@ function renderProgress() {
   freshSinceRender = 0;
 }
 
-function showRxFile(name: string, totalLen: number) {
+function showRxFile(name: string, totalLen: number, verified: boolean) {
   if (name) $("rx-file").textContent = safeName(name);
   else setText($("rx-file"), "receive.noname");
-  $("rx-size").textContent = formatBytes(totalLen);
+  if (verified) setText($("rx-size"), "receive.wireSize", { size: formatBytes(totalLen) });
+  else $("rx-size").textContent = formatBytes(totalLen);
 }
 
 function onDecoded(bytes: Uint8Array) {
@@ -382,7 +457,7 @@ function onDecoded(bytes: Uint8Array) {
     }
     return;
   }
-  if (header.totalLen > MAX_TRANSFER_BYTES) {
+  if (header.totalLen > wireSizeLimit(parsed.verified)) {
     failReceive("receive.limit");
     return;
   }
@@ -393,7 +468,7 @@ function onDecoded(bytes: Uint8Array) {
       header.sessionId,
       header.totalLen,
     );
-    session = { header: { ...header }, name: parsed.name, kind: parsed.kind };
+    session = { header: { ...header }, name: parsed.name, kind: parsed.kind, verified: parsed.verified };
     receptionEstimator.reset();
     metric("m-rate").textContent = "—";
     metric("m-time").textContent = "—";
@@ -402,7 +477,7 @@ function onDecoded(bytes: Uint8Array) {
     lastFrameTs = startTs;
     pulseIdx = 0;
     freshSinceRender = 0;
-    showRxFile(session.name, header.totalLen);
+    showRxFile(session.name, header.totalLen, parsed.verified);
   } else {
     const first = session.header;
     if (
@@ -411,6 +486,7 @@ function onDecoded(bytes: Uint8Array) {
       first.totalLen !== header.totalLen ||
       first.payloadFnv !== header.payloadFnv ||
       session.kind !== parsed.kind ||
+      session.verified !== parsed.verified ||
       (session.name && parsed.name && session.name !== parsed.name)
     ) {
       setText(stats, "receive.badStream");
@@ -418,7 +494,7 @@ function onDecoded(bytes: Uint8Array) {
     }
     if (!session.name && parsed.name) {
       session.name = parsed.name;
-      showRxFile(session.name, session.header.totalLen);
+      showRxFile(session.name, session.header.totalLen, session.verified);
     }
   }
   const previous = decoder.framesNew;
@@ -449,7 +525,26 @@ function onDecoded(bytes: Uint8Array) {
       failReceive("receive.hashFailed");
       return;
     }
-    finish(payload, seconds, session!.header.totalLen, session!.name, session!.kind);
+    const { name, kind, verified } = session!;
+    if (!verified) {
+      finish(payload, seconds, name, kind);
+      return;
+    }
+    stopCapture(true);
+    renderProgress();
+    const gen = captureGen;
+    const controller = new AbortController();
+    verification = controller;
+    void verifyPayload(payload, controller.signal).then((original) => {
+      if (gen !== captureGen || !entered) return;
+      if (!original) {
+        failReceive("receive.hashFailed");
+        return;
+      }
+      finish(original, seconds, name, kind, payload.length);
+    }).catch(() => {
+      if (gen === captureGen && entered) failReceive("receive.hashFailed");
+    });
   }
 }
 
@@ -566,9 +661,9 @@ async function sharePayload(
 function finish(
   payload: Uint8Array,
   seconds: number,
-  totalLen: number,
   name: string,
   kind: TransferKind,
+  verifiedWireSize?: number,
 ) {
   done = true;
   stopCapture();
@@ -583,10 +678,10 @@ function finish(
   const metadata = resolveFileMeta(payload, name);
   const fileName = metadata.fileName;
   const mime = kind === "text" ? "text/plain" : metadata.mime;
-  const size = formatBytes(totalLen);
-  const rate = seconds >= 0.1 ? formatRate(totalLen / seconds) : "— KB/s";
+  const size = formatBytes(payload.length);
+  const rate = seconds >= 0.1 ? formatRate((verifiedWireSize ?? payload.length) / seconds) : "— KB/s";
   metric("m-eta").textContent = "0:00";
-  setText(stats, "receive.summary", {
+  setText(stats, verifiedWireSize !== undefined ? "receive.shaSummary" : "receive.summary", {
     name: fileName,
     size,
     sec: seconds.toFixed(1),
@@ -813,6 +908,9 @@ function resetReceive() {
   preview.style.display = "none";
   metricsEl.style.display = "none";
   restartBtn.style.display = "none";
+  cameraSelect.disabled = false;
+  cameraSelect.value = selectedCamera;
+  cameraStatus.textContent = "";
   settings.style.display = "";
   startBtn.style.display = "";
   capSet("cap-camera", "", "receive.capPendingCam");

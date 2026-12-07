@@ -1,3 +1,4 @@
+import { prepareVerifiedPayload } from "../shared/transfer-payload";
 // File selection → pixel-aligned QR frames with bounded reads and stable pacing.
 
 import QRCode from "qrcode";
@@ -8,10 +9,11 @@ import {
   fnv1a,
   MAX_TRANSFER_BYTES,
   packFrame,
+  wireSizeLimit,
   type FrameHeader,
 } from "../shared/protocol";
 import { setTransferActive, store } from "./store";
-import { guessMime } from "./util";
+import { guessMime, sniffMime } from "./util";
 import { formatBytes } from "./transfer-metrics";
 import { setText, type I18nKey } from "./i18n";
 import { ScreenWakeLock } from "./wake-lock";
@@ -57,6 +59,8 @@ export function blockLenFor(frameBytes: number): number {
   return frameBytes - HEADER_LEN - 1 - NAME_FIELD_LEN;
 }
 
+const cfgFormat = $("cfg-format") as HTMLSelectElement;
+let preparation: AbortController | undefined;
 let generation = 0; // bumped on stop/exit/clear; stale loops and timers die
 let pickSeq = 0; // guards against an older file resolve overwriting a newer pick
 let active = false;
@@ -82,6 +86,11 @@ function normalizeCapacity(): number {
   return Number(cfgBytes.value);
 }
 
+function initialBlockLimit(): number {
+  // Compression may bring a large file within the selected frame limit.
+  return cfgFormat.value === "verified" ? Infinity : blockLenFor(normalizeCapacity());
+}
+
 function loadFile(file: File) {
   if (!entered) return;
   showInputMode("file");
@@ -90,7 +99,7 @@ function loadFile(file: File) {
   const error = sizeError(
     file.size,
     file.name,
-    blockLenFor(normalizeCapacity()),
+    initialBlockLimit(),
   );
   if (error) {
     clearSelection();
@@ -106,7 +115,7 @@ function loadFile(file: File) {
       const sizeIssue = sizeError(
         payload.length,
         file.name,
-        blockLenFor(normalizeCapacity()),
+        initialBlockLimit(),
       );
       if (sizeIssue) {
         clearSelection();
@@ -120,7 +129,7 @@ function loadFile(file: File) {
         mime: file.type || guessMime(file.name),
       };
       showFileMeta();
-      startStream();
+      void startStream();
     })
     .catch((err: unknown) => {
       if (pick !== pickSeq || !entered) return;
@@ -163,7 +172,7 @@ function loadText() {
     mime: "text/plain",
   };
   showFileMeta();
-  startStream();
+  void startStream();
 }
 
 function showFileMeta() {
@@ -197,9 +206,10 @@ function sizeError(
   length: number,
   name: string,
   blockLen: number,
+  maxBytes = MAX_TRANSFER_BYTES,
 ): { key: I18nKey; vars?: Record<string, string | number> } | null {
   if (length === 0) return { key: "send.empty" };
-  if (length > MAX_TRANSFER_BYTES) return { key: "send.memoryLimit" };
+  if (length > maxBytes) return { key: "send.memoryLimit" };
   const k = Math.ceil(length / blockLen);
   if (k > 0xffff) return { key: "send.tooManyBlocks", vars: { name, k } };
   return null;
@@ -207,6 +217,8 @@ function sizeError(
 
 function haltStream() {
   generation++;
+  preparation?.abort();
+  preparation = undefined;
   active = false;
   stage.hidden = true;
   $("send-paused").hidden = !store.pending;
@@ -221,7 +233,7 @@ function haltStream() {
   setTransferActive("send", false);
 }
 
-function startStream() {
+async function startStream() {
   haltStream();
   const gen = generation;
   if (!entered) return;
@@ -230,25 +242,61 @@ function startStream() {
     setText(specs, "send.choose");
     return;
   }
-  const payload = p.payload;
+  const verified = cfgFormat.value === "verified";
+  let payload = p.payload;
+  if (verified) {
+    const controller = new AbortController();
+    preparation = controller;
+    setTransferActive("send", true);
+    txActions.hidden = false;
+    txProgress.hidden = true;
+    btnStop.hidden = false;
+    btnResend.hidden = true;
+    $("send-paused").hidden = true;
+    setText(specs, "send.preparing");
+    try {
+      // Skip common formats whose contents are already compressed. Use the
+      // signature when available, since file pickers can supply a generic MIME.
+      const mime = p.kind === "text" ? "text/plain" : sniffMime(payload) ?? p.mime.toLowerCase();
+      const precompressed = /^(image\/(?!bmp|svg)|audio\/(?!wav)|video\/|application\/(zip|gzip|pdf|x-7z-compressed|x-rar|vnd\.openxmlformats|vnd\.oasis\.opendocument))/.test(mime);
+      payload = await prepareVerifiedPayload(payload, !precompressed, controller.signal);
+    } catch {
+      if (gen !== generation) return;
+      haltStream();
+      setText(specs, "send.prepareFailed");
+      return;
+    }
+    if (gen !== generation) return;
+    preparation = undefined;
+  }
   const txFps = Number(cfgFps.value);
   const frameBytes = normalizeCapacity();
   const ecc = cfgEcc.value as "L" | "M" | "Q" | "H";
   const displayPx = Number(cfgSize.value);
   // Respect the selected density and ECC rather than making a denser QR just
-  // to fit. A single code carries the original bytes without fountain padding.
+  // to fit. A single code carries the whole wire payload without fountain padding.
   const singleCode = payload.length <= blockLenFor(frameBytes);
   const lanes = singleCode ? 1 : cfgLanes.value === "2" ? 2 : 1;
   const blockLen = singleCode ? payload.length : blockLenFor(frameBytes);
-  const tooBig = sizeError(payload.length, p.name, blockLen);
+  const tooBig = sizeError(payload.length, p.name, blockLen, wireSizeLimit(verified));
   if (tooBig) {
+    haltStream();
     setText(specs, tooBig.key, tooBig.vars);
     return;
   }
   if (gen !== generation) return; // superseded while checking
-  const sessionId = crypto.getRandomValues(new Uint16Array(1))[0]!;
   const name = p.name; // packFrame truncates by bytes, on a code-point boundary
-  const encoder = singleCode ? null : new LTEncoder(payload, blockLen, sessionId);
+  let sessionId: number;
+  let encoder: LTEncoder | null;
+  try {
+    sessionId = crypto.getRandomValues(new Uint16Array(1))[0]!;
+    encoder = singleCode ? null : new LTEncoder(payload, blockLen, sessionId);
+  } catch (err) {
+    haltStream();
+    txActions.hidden = false;
+    setText(specs, "send.genErr", { msg: err instanceof Error ? err.message : String(err) });
+    return;
+  }
   const header: FrameHeader = {
     sessionId,
     seq: 0,
@@ -308,6 +356,7 @@ function startStream() {
       encoder ? encoder.encode(seq) : payload,
       name,
       p.kind,
+      verified,
     );
     const qr = QRCode.create(
       [{ data: bytes, mode: "byte" } as unknown as QRCode.QRCodeSegment],
@@ -506,9 +555,9 @@ dropzone.addEventListener("drop", (e) => {
   loadFile(f);
 });
 
-for (const el of [cfgFps, cfgBytes, cfgEcc, cfgSize, cfgLanes]) {
+for (const el of [cfgFps, cfgBytes, cfgEcc, cfgSize, cfgLanes, cfgFormat]) {
   el.addEventListener("change", () => {
     normalizeCapacity();
-    if (active && store.pending) void startStream();
+    if ((active || preparation) && store.pending) void startStream();
   });
 }

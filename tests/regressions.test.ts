@@ -28,6 +28,7 @@ class Element {
   onclick: (() => unknown) | null = null; onchange: (() => unknown) | null = null;
   classList = { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() };
   append(e: Element) { this.children.push(e); }
+  replaceChildren(...elements: Element[]) { this.children = elements; }
   querySelector() { return this; }
   querySelectorAll() { return []; }
   addEventListener(name: string, cb: (event?: unknown) => unknown) { this.events.set(name, cb); }
@@ -46,7 +47,7 @@ class FakeWorker {
   emit(bytes: Uint8Array) { this.onmessage?.({ data: { id: 1, bytes: [bytes] } }); }
 }
 let els: Map<string, Element>;
-let media: { getUserMedia: ReturnType<typeof vi.fn> };
+let media: { getUserMedia: ReturnType<typeof vi.fn>; enumerateDevices: ReturnType<typeof vi.fn> };
 let stopped: ReturnType<typeof vi.fn>;
 let release: ReturnType<typeof vi.fn>;
 let lock: ReturnType<typeof vi.fn>;
@@ -67,7 +68,7 @@ beforeEach(() => {
   });
   els = new Map(); FakeWorker.all = [];
   stopped = vi.fn(); release = vi.fn().mockResolvedValue(undefined); lock = vi.fn().mockResolvedValue({ release });
-  media = { getUserMedia: vi.fn().mockResolvedValue(stream()) };
+  media = { getUserMedia: vi.fn().mockResolvedValue(stream()), enumerateDevices: vi.fn().mockResolvedValue([]) };
   vi.stubGlobal('document', { getElementById: el, createElement: () => new Element(), querySelectorAll: () => [], documentElement: {}, addEventListener: vi.fn(), visibilityState: 'visible' });
   vi.stubGlobal('window', { isSecureContext: true, setInterval, setTimeout, addEventListener: vi.fn(), removeEventListener: vi.fn(), innerWidth: 390, innerHeight: 844, devicePixelRatio: 1 });
   vi.stubGlobal('navigator', { mediaDevices: media, language: 'en', wakeLock: { request: lock } });
@@ -77,6 +78,7 @@ beforeEach(() => {
   vi.stubGlobal('requestAnimationFrame', vi.fn().mockReturnValue(1));
   vi.stubGlobal('cancelAnimationFrame', vi.fn());
   vi.stubGlobal('ImageData', class { data: Uint8ClampedArray; constructor(w: number, h: number) { this.data = new Uint8ClampedArray(w * h * 4); } });
+  el('cfg-format').value = 'legacy'; // existing cases pin backwards compatibility
   el('cfg-width').value = '1280'; el('cfg-capfps').value = '60'; el('cfg-workers').value = '2';
   el('frame-pulses').children = [new Element()];
   for (const [id, val] of Object.entries({ 'cfg-fps': '24', 'cfg-bytes': '500', 'cfg-ecc': 'L', 'cfg-size': '900', 'cfg-lanes': '1' })) el(id).value = val;
@@ -797,4 +799,110 @@ it('uses readable MB in a verified large file result and completes ETA', async (
   expect(el('stats').textContent).toContain('2.0 MB');
   expect(el('result').children.some(x => x.textContent === 'result.bin · 2.0 MB')).toBe(true);
   expect(el('m-eta').textContent).toBe('0:00');
+});
+
+it('compresses on the normal send path and verifies original bytes before offering the result', async () => {
+  const create = vi.spyOn(QRCode, 'create');
+  try {
+    el('cfg-format').value = 'verified';
+    const sender = await import('../src/send');
+    sender.enterSend();
+    el('send-mode-text').click();
+    const message = 'Offline transfer · 光码互传\n'.repeat(100);
+    el('text-input').value = message;
+    el('text-form').events.get('submit')?.({ preventDefault() {} });
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const segments = create.mock.calls[0]![0] as unknown as { data: Uint8Array }[];
+    const encoded = segments[0]!.data;
+    const parsed = parseFrame(encoded)!;
+    expect(parsed.verified).toBe(true);
+    expect(parsed.header.k).toBe(1);
+    expect(parsed.block.length).toBeLessThan(415);
+    sender.exitSend();
+
+    await receiver();
+    FakeWorker.all[0]!.emit(encoded);
+    expect(el('result').children).toHaveLength(0);
+    await vi.waitFor(() => expect(el('stats').textContent).toContain('SHA-256 verified'));
+    const panel = el('result').children.find(x => x.className === 'received-text-panel');
+    expect(panel?.children.find(x => x.id === 'received-text')?.value).toBe(message);
+  } finally {
+    create.mockRestore();
+  }
+});
+
+it('rejects a failed SHA-256 check even when the transport checksum passes', async () => {
+  const { prepareVerifiedPayload } = await import('../shared/transfer-payload');
+  const original = new TextEncoder().encode('a verified document');
+  const wire = await prepareVerifiedPayload(original, false, new AbortController().signal);
+  wire[wire.length - 1] = 0;
+  await receiver();
+  FakeWorker.all[0]!.emit(packFrame({
+    sessionId: 1234, seq: 0, k: 1, blockLen: wire.length, totalLen: wire.length, payloadFnv: fnv1a(wire),
+  }, wire, 'example.txt', 'file', true));
+  await vi.waitFor(() => expect(el('stats').textContent).toContain('verification failed'));
+  expect(el('result').children).toHaveLength(0);
+});
+
+it('offers camera selection, enables available continuous focus, and preserves progress if a switch fails', async () => {
+  const front = { kind: 'videoinput', deviceId: 'front', label: 'Front' };
+  const rear = { kind: 'videoinput', deviceId: 'rear', label: 'Rear' };
+  media.enumerateDevices.mockResolvedValue([front, rear]);
+  const track = {
+    stop: vi.fn(), getSettings: () => ({ deviceId: 'rear' }),
+    getCapabilities: () => ({ focusMode: ['continuous'] }),
+    applyConstraints: vi.fn().mockResolvedValue(undefined),
+  };
+  const rearStream = { getTracks: () => [track], getVideoTracks: () => [track] };
+  media.getUserMedia.mockResolvedValueOnce(rearStream)
+    .mockRejectedValueOnce(new DOMException('camera unavailable', 'NotReadableError'))
+    .mockResolvedValueOnce(rearStream);
+  await receiver();
+  expect(el('camera-picker').hidden).toBe(false);
+  expect(el('cfg-camera').children.map(x => x.value)).toEqual(['', 'front', 'rear']);
+  expect(track.applyConstraints).toHaveBeenCalledWith({ advanced: [{ focusMode: 'continuous' }] });
+
+  const data = new Uint8Array([19, 31]);
+  const encoder = new LTEncoder(data, 1, 1234);
+  const makeFrame = (value: number) => {
+    const seq = Array.from({ length: 100 }, (_, i) => i).find(i => encoder.encode(i)[0] === value)!;
+    return packFrame({
+      sessionId: 1234, seq, k: 2, blockLen: 1, totalLen: 2, payloadFnv: fnv1a(data),
+    }, encoder.encode(seq), 'camera.bin');
+  };
+  FakeWorker.all[0]!.emit(makeFrame(19));
+  el('cfg-camera').value = 'front';
+  el('cfg-camera').onchange?.();
+  await settle();
+  expect(track.stop).toHaveBeenCalledOnce();
+  expect(media.getUserMedia.mock.calls[1]![0].video.deviceId).toEqual({ exact: 'front' });
+  expect(media.getUserMedia.mock.calls[2]![0].video.deviceId).toEqual({ exact: 'rear' });
+  expect(el('cfg-camera').value).toBe('rear');
+  expect(el('camera-status').textContent).toContain('Resumed with the previous camera');
+  const resumed = FakeWorker.all[2]!;
+  resumed.ready();
+  resumed.emit(makeFrame(31));
+  expect(el('stats').textContent).toContain('hash verified');
+});
+
+it('verifies a multi-frame file and keeps the original bytes on forwarding', async () => {
+  const { prepareVerifiedPayload } = await import('../shared/transfer-payload');
+  const original = new Uint8Array(7200).map((_, i) => (i * 29) % 251);
+  const wire = await prepareVerifiedPayload(original, false, new AbortController().signal);
+  await receiver();
+
+  const encoder = new LTEncoder(wire, 415, 1234);
+  const checksum = fnv1a(wire);
+  for (let seq = 0; seq < encoder.k * 6 && !stopped.mock.calls.length; seq++) {
+    if (seq % 4 === 0) continue;
+    const header = {
+      sessionId: 1234, seq, k: encoder.k, blockLen: 415, totalLen: wire.length, payloadFnv: checksum,
+    };
+    FakeWorker.all[0]!.emit(packFrame(header, encoder.encode(seq), 'archive.bin', 'file', true));
+  }
+
+  await vi.waitFor(() => expect(el('stats').textContent).toContain('SHA-256 verified'));
+  el('result').children.at(-1)!.click();
+  const { store } = await import('../src/store');
+  expect(store.pending).toMatchObject({ name: 'archive.bin', kind: 'file', payload: original });
 });

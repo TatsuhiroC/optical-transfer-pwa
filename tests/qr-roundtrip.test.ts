@@ -66,3 +66,26 @@ it("actual QR PNG and ZXing WASM preserve binary frame bytes at small, default a
     }
   }
 });
+
+it("round-trips a verified gzip payload through the QR decoder", async () => {
+  const { prepareVerifiedPayload, verifyPayload } = await import("../shared/transfer-payload");
+  prepareZXingModule({
+    overrides: { wasmBinary: readFileSync("node_modules/zxing-wasm/dist/reader/zxing_reader.wasm") },
+  });
+  const original = new TextEncoder().encode("光码互传 · Optical Transfer\n".repeat(200));
+  const signal = new AbortController().signal;
+  const wire = await prepareVerifiedPayload(original, true, signal);
+  expect(wire.length).toBeLessThan(original.length);
+  const frame = packFrame({
+    sessionId: 1, seq: 0, k: 1, blockLen: wire.length, totalLen: wire.length, payloadFnv: fnv1a(wire),
+  }, wire, "message.txt", "text", true);
+  const png = await QRCode.toBuffer(
+    [{ data: frame, mode: "byte" } as unknown as QRCode.QRCodeSegment],
+    { scale: 5, errorCorrectionLevel: "L" },
+  );
+  const [qr] = await readBarcodes(png, { formats: ["QRCode"] });
+  const parsed = parseFrame(qr!.bytes)!;
+  expect(parsed.verified).toBe(true);
+  expect(parsed.kind).toBe("text");
+  expect(await verifyPayload(parsed.block, signal)).toEqual(original);
+});

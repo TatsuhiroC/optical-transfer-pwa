@@ -32,15 +32,29 @@ New receivers treat old unmarked data as files, without inferring messages from 
 
 QR frames carry binary bytes directly, without Base64, hex or JSON. The default 2431-byte frame carries 2346 content bytes and 85 bytes of header, name and kind metadata: about 96.50% content within the application frame, excluding QR-standard error correction and other QR overhead. Repeating metadata avoids dependence on a particular first frame. The session ID and sequence number reconstruct fountain equations without sending an additional list of source-block indices.
 
-增加每帧容量不改变文件字节数，只会改变分帧数量和二维码密度；更小的格子可能降低手机识别成功率。当前不压缩传输内容。无损压缩需要比较完整压缩结果是否更小，并在接收端限制解压后的长度与资源消耗；短文本和已经压缩过的文件不保证获益。
+增加每帧容量会改变分帧数量和二维码密度。更小的格子可能降低手机识别成功率。
 
-Increasing frame capacity does not shrink files; it changes frame count and QR density, potentially making smaller modules harder for phones to read. Transfer content is currently uncompressed. Lossless compression would need to compare the complete compressed size and bound decoded length and resource usage on the receiver; short text and already compressed files are not guaranteed to benefit.
+Increasing frame capacity changes frame count and QR density. Smaller modules can make phone scanning harder.
+
+## 传输格式 / Transfer formats
+
+默认格式使用标识 `D1 A7`，沿用现有帧头大小和喷泉编码。开始分块前，在内容前添加 37 字节：1 字节压缩方式（0 为原始字节，1 为 gzip）、4 字节原始长度（小端序）和 32 字节原始内容的 SHA-256。元信息只占用一次空间。发送端避开常见已压缩格式，且仅在 gzip 缩小内容时采用压缩。能装入一帧的内容仍使用静态码。
+
+The default format identifies itself as `D1 A7` and uses the existing frame size and fountain encoding. Its 37-byte prefix contains one compression byte (0 for raw, 1 for gzip), four bytes for the original length (little-endian) and 32 bytes for the original content’s SHA-256. The prefix is added once before splitting. The sender skips common precompressed formats and keeps gzip only when it shrinks the content. Data that fits in one frame uses a static code.
+
+接收端先核对传输数据的 FNV，再根据声明长度（最多 64 MiB）限制解压输出，最后核对原始长度和 SHA-256。校验通过才可导出。接收过程中显示的是传输数据量，完成后显示原始内容大小。
+
+The receiver checks FNV over the transmitted bytes, limits decompression to the declared original length (at most 64 MiB), then verifies the original length and SHA-256 before export. Live progress shows the amount transferred, and the completed result shows the original size.
+
+兼容格式使用 `D1 0C`，仍可由新版接收。向旧版发送时，在发送设置将传输格式选为“兼容旧版”。该模式沿用原始载荷和 FNV 校验。
+
+Current receivers also accept the `D1 0C` compatibility format. Choose “Older receiver compatibility” in sender settings when the other device runs an older version. This mode uses raw payload bytes and FNV verification.
 
 ## 文件与资源上限 / File and resource limits
 
-文件上限为 **64 MiB**（67,108,864 字节）。最多 65535 个源数据块，因此有效上限是 `min(64 MiB, 65535 × (bytes/frame − 85))`。发送端在读文件前检查大小，纠错等级限制可选择的单帧容量。
+原始内容上限为 **64 MiB**（67,108,864 字节）。最多 65535 个源数据块，每块容量是 `bytes/frame − 85`。默认格式的传输上限另为一次性前缀预留 37 字节。发送端在读文件前检查大小，纠错等级限制可选择的单帧容量。
 
-Files are capped at **64 MiB** (67,108,864 bytes). The 65535-block limit makes the effective cap `min(64 MiB, 65535 × (bytes/frame − 85))`. The sender checks size before reading; QR error correction constrains frame capacity.
+Original content is capped at **64 MiB** (67,108,864 bytes). The stream can have at most 65535 source blocks, each with a capacity of `bytes/frame − 85` bytes. The default wire format allows 37 extra bytes above the content cap for its prefix. The sender checks size before reading; QR error correction constrains frame capacity.
 
 解码状态预算为 128 MiB，每会话最多 `max(1024, 8 × K)` 个不同帧。该预算不等于总内存；文件拼装、预览和原生导出另需空间。同一会话的文件参数、校验值和名称必须一致，校验失败不能保存、分享或转发。
 
@@ -95,6 +109,6 @@ Progress updates five times per second and ignores duplicate-frame redraws. Diag
 
 ## 数据保护 / Data protection
 
-文件不上传服务器，但光学通道为明文。FNV 用于检测意外传输错误，不是加密或发送者身份认证。
+文件不上传服务器，但光学通道为明文。FNV 和 SHA-256 用于核对数据完整性。光学传输不提供加密或发送者身份认证。
 
-Files are not uploaded to a server, but optical frames contain plaintext. FNV detects accidental corruption; it does not encrypt data or authenticate the sender.
+Files are not uploaded to a server, but optical frames contain plaintext. FNV and SHA-256 check data integrity. Optical transfer provides neither encryption nor sender authentication.
